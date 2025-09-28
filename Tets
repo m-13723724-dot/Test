@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Bytebeat Player</title>
+  <style>
+    :root{--bg:#0f1724;--card:#111827;--muted:#9ca3af;--accent:#60a5fa}
+    body{font-family:Inter,system-ui,Segoe UI,Roboto,Arial;background:linear-gradient(180deg,#071124 0%,#0b1220 100%);color:#e6eef8;display:flex;align-items:flex-start;gap:20px;padding:24px}
+    .card{background:rgba(255,255,255,0.04);border-radius:12px;padding:16px;max-width:880px;width:100%;box-shadow:0 6px 18px rgba(2,6,23,.6)}
+    h1{margin:0 0 8px;font-size:18px}
+    label{font-size:13px;color:var(--muted)}
+    textarea{width:100%;height:120px;border-radius:8px;padding:10px;background:#061021;color:#dbeafe;border:1px solid rgba(255,255,255,0.04);font-family:monospace;font-size:13px}
+    .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    select,input[type=range]{appearance:none}
+    button{background:var(--accent);color:#05223a;border:0;padding:10px 12px;border-radius:8px;font-weight:600;cursor:pointer}
+    .small{font-size:13px;color:var(--muted)}
+    .visual{width:100%;height:120px;background:#021121;border-radius:8px;display:block}
+    .presets{display:flex;gap:8px;flex-wrap:wrap}
+    .preset-btn{background:transparent;border:1px solid rgba(255,255,255,0.06);padding:6px 8px;border-radius:6px;color:var(--muted);cursor:pointer}
+    footer{font-size:12px;color:var(--muted);margin-top:10px}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Bytebeat player — single-file HTML</h1>
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div>
+        <label class="small">Preset</label>
+        <div class="presets" id="presets"></div>
+      </div>
+      <div style="text-align:right">
+        <label class="small">Tempo (speed)</label>
+        <div class="row"><input id="speed" type="range" min="0.25" max="4" step="0.01" value="1" style="width:180px"> <span id="speedVal" class="small">1.00×</span></div>
+      </div>
+    </div>
+
+    <label class="small">Bytebeat expression (JavaScript with variable <code>t</code>)</label>
+    <textarea id="code">(t*(t>>5|t>>8))>>(t>>16)</textarea>
+
+    <div class="row" style="margin-top:10px;">
+      <button id="play">Play</button>
+      <button id="stop" disabled>Stop</button>
+
+      <label class="small">Volume</label>
+      <input id="vol" type="range" min="0" max="1" step="0.01" value="0.25" style="width:140px">
+
+      <label class="small">Sample rate</label>
+      <select id="sr">
+        <option value="44100">44100 Hz</option>
+        <option value="48000" selected>48000 Hz</option>
+        <option value="22050">22050 Hz</option>
+      </select>
+
+      <button id="apply">Apply settings</button>
+    </div>
+
+    <canvas id="vis" class="visual" width="800" height="120"></canvas>
+
+    <footer>
+      Tip: Use simple integer operations (<<, >>, &, |, ^, +, -) with t. Example presets below. This runs locally in your browser.
+    </footer>
+  </main>
+
+  <script>
+    const PRESETS = [
+      {name:'Classic 1', code:'(t*(t>>5|t>>8))>>(t>>16)'},
+      {name:'Melody-ish', code:'(t*(t>>5|t>>8))&127'},
+      {name:'Drum-like', code:'(t*(t>>11&t>>8)&123) + (t>>4)'} ,
+      {name:'Risset-ish', code:'(t*(t>>5|t>>8))%255'},
+      {name:'Sine-ish (demo)', code:'Math.floor(128+127*Math.sin(t/100))'}
+    ];
+
+    const presetsDiv = document.getElementById('presets');
+    PRESETS.forEach(p=>{
+      const btn=document.createElement('button');btn.className='preset-btn';btn.textContent=p.name;btn.title=p.code;
+      btn.onclick=()=>{document.getElementById('code').value=p.code};presetsDiv.appendChild(btn);
+    });
+
+    let audioCtx = null;
+    let workletNode = null;
+    let gainNode = null;
+    let analyser = null;
+    let running=false;
+
+    const playBtn = document.getElementById('play');
+    const stopBtn = document.getElementById('stop');
+    const applyBtn = document.getElementById('apply');
+    const codeEl = document.getElementById('code');
+    const volEl = document.getElementById('vol');
+    const srEl = document.getElementById('sr');
+    const speedEl = document.getElementById('speed');
+    const speedVal = document.getElementById('speedVal');
+
+    speedEl.addEventListener('input', ()=>{speedVal.textContent = Number(speedEl.value).toFixed(2)+ '×'});
+
+    async function start() {
+      if(running) return;
+      audioCtx = new (window.AudioContext||window.webkitAudioContext)({sampleRate: Number(srEl.value)});
+      const processorCode = `
+        class BytebeatProcessor extends AudioWorkletProcessor {
+          constructor(){
+            super();
+            this.t = 0;
+            this.sampleRate = sampleRate;
+            this.speed = 1.0;
+            this.gain = 0.25;
+            this.byteFn = (t)=>0;
+            this.port.onmessage = (ev)=>{
+              if(ev.data.type==='code'){ try{ this.byteFn = new Function('t','sr','return ('+ev.data.code+');'); }catch(e){ this.byteFn=(t)=>0 } }
+              if(ev.data.type==='speed') this.speed = ev.data.speed||1.0;
+              if(ev.data.type==='gain') this.gain = ev.data.gain||0.25;
+            }
+          }
+          process(inputs, outputs, parameters){
+            const out = outputs[0];
+            const ch = out[0];
+            for(let i=0;i<ch.length;i++){
+              try{
+                const val = this.byteFn(Math.floor(this.t), this.sampleRate) & 255;
+                ch[i] = ((val/127.5)-1.0) * this.gain;
+              }catch(e){ ch[i]=0 }
+              this.t += this.speed;
+            }
+            return true;
+          }
+        }
+        registerProcessor('bytebeat-processor', BytebeatProcessor);
+      `;
+      const blob = new Blob([processorCode],{type:'application/javascript'});
+      const moduleURL = URL.createObjectURL(blob);
+      try{
+        await audioCtx.audioWorklet.addModule(moduleURL);
+      }catch(err){
+        console.error('Worklet failed to load',err);
+        alert('AudioWorklet not available in this browser. Try Chrome or Firefox (desktop) or allow experimental features.');
+        return;
+      }finally{ URL.revokeObjectURL(moduleURL); }
+
+      workletNode = new AudioWorkletNode(audioCtx,'bytebeat-processor');
+      gainNode = audioCtx.createGain(); gainNode.gain.value = Number(volEl.value);
+      analyser = audioCtx.createAnalyser(); analyser.fftSize = 2048;
+
+      workletNode.connect(gainNode).connect(analyser).connect(audioCtx.destination);
+
+      workletNode.port.postMessage({type:'code', code: codeEl.value});
+      workletNode.port.postMessage({type:'gain', gain: Number(volEl.value)});
+      workletNode.port.postMessage({type:'speed', speed: Number(speedEl.value)});
+
+      running = true; playBtn.disabled = true; stopBtn.disabled = false;
+      drawVisualizer();
+    }
+
+    function stop(){
+      if(!running) return;
+      try{ workletNode.disconnect
